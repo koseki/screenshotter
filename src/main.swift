@@ -719,6 +719,7 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
                                      .systemYellow, .black, .white]
     private let toolbarH: CGFloat = 48
     private var toolbarView: NSView!
+    private var toolbarMinWidth: CGFloat = 0
     private weak var toolsControl: NSSegmentedControl?
     private weak var widthSlider: NSSlider?
 
@@ -762,8 +763,8 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
         content.addSubview(toolbarView)
 
         window.contentView = content
-        window.center()
         window.makeFirstResponder(annotationView)
+        resizeForContent()   // lay out now that the toolbar's min width is known
         annotationView.onCanvasResized = { [weak self] in self?.resizeForContent() }
         annotationView.onCopyImage = { [weak self] in self?.copyAction() }
         annotationView.onToolChanged = { [weak self] tool in
@@ -785,10 +786,14 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
     private func resizeForContent() {
         guard let window = window, let content = window.contentView else { return }
         let disp = PreviewWindowController.displaySize(for: annotationView.pixelSize, toolbarH: toolbarH)
-        window.setContentSize(NSSize(width: disp.width, height: disp.height + toolbarH))
-        content.frame = NSRect(x: 0, y: 0, width: disp.width, height: disp.height + toolbarH)
-        annotationView.frame = NSRect(x: 0, y: 0, width: disp.width, height: disp.height)
-        toolbarView.frame = NSRect(x: 0, y: disp.height, width: disp.width, height: toolbarH)
+        // Window must be at least as wide as the toolbar; the image is drawn
+        // aspect-fit (letterboxed) within the extra width.
+        let vis = NSScreen.main?.visibleFrame.size ?? NSSize(width: 1440, height: 850)
+        let contentW = min(max(disp.width, toolbarMinWidth), vis.width - 24)
+        window.setContentSize(NSSize(width: contentW, height: disp.height + toolbarH))
+        content.frame = NSRect(x: 0, y: 0, width: contentW, height: disp.height + toolbarH)
+        annotationView.frame = NSRect(x: 0, y: 0, width: contentW, height: disp.height)
+        toolbarView.frame = NSRect(x: 0, y: disp.height, width: contentW, height: toolbarH)
         window.center()
         annotationView.needsDisplay = true
     }
@@ -800,6 +805,7 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
         bar.state = .active
 
         let stack = NSStackView(frame: bar.bounds)
+        stack.autoresizingMask = [.width, .height]
         stack.orientation = .horizontal
         stack.alignment = .centerY
         stack.spacing = 8
@@ -879,6 +885,9 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
         stack.addArrangedSubview(save)
 
         bar.addSubview(stack)
+        // Remember the toolbar's minimum width so the window never shrinks
+        // narrower than its controls (which would hide the buttons).
+        toolbarMinWidth = stack.fittingSize.width
         return bar
     }
 
