@@ -178,6 +178,13 @@ final class AnnotationView: NSView, NSTextFieldDelegate {
     var currentLineWidth: CGFloat = 4
     var onCopy: (() -> Void)?
     var onCanvasResized: (() -> Void)?
+    var onToolChanged: ((Tool) -> Void)?
+
+    // Single-key tool shortcuts (industry-standard layout).
+    static let toolKeyMap: [String: Tool] = [
+        "v": .select, "a": .arrow, "r": .rect, "o": .ellipse,
+        "p": .pen, "h": .highlighter, "t": .text
+    ]
 
     // Controller sizes the window from this.
     var pixelSize: NSSize { canvasSize }
@@ -523,6 +530,15 @@ final class AnnotationView: NSView, NSTextFieldDelegate {
             deleteSelection()
             return
         }
+        // Single-key tool shortcuts (no modifiers; not while editing text, since
+        // then the field editor is first responder and receives the key).
+        if event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
+           let ch = event.charactersIgnoringModifiers?.lowercased(),
+           let tool = AnnotationView.toolKeyMap[ch] {
+            currentTool = tool
+            onToolChanged?(tool)
+            return
+        }
         super.keyDown(with: event)
     }
 
@@ -628,6 +644,7 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
                                      .systemYellow, .black, .white]
     private let toolbarH: CGFloat = 48
     private var toolbarView: NSView!
+    private weak var toolsControl: NSSegmentedControl?
 
     // Fit display size within the visible screen area (minus title bar,
     // toolbar and a margin) so the OS never shrinks an oversized window,
@@ -673,6 +690,9 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
         window.makeFirstResponder(annotationView)
         annotationView.onCopy = { [weak self] in self?.copyAction() }
         annotationView.onCanvasResized = { [weak self] in self?.resizeForContent() }
+        annotationView.onToolChanged = { [weak self] tool in
+            self?.toolsControl?.selectedSegment = tool.rawValue
+        }
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -708,14 +728,14 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
         stack.autoresizingMask = [.width, .height]
 
         // Tool selector (SF Symbols). Order matches the Tool enum.
-        let toolDefs: [(symbol: String, label: String, tip: String)] = [
-            ("cursorarrow", "↖", "選択/移動"),
-            ("arrow.right", "→", "矢印"),
-            ("rectangle", "□", "四角形"),
-            ("circle", "○", "楕円"),
-            ("pencil", "ペン", "ペン"),
-            ("highlighter", "蛍光", "蛍光ペン"),
-            ("textformat", "T", "テキスト"),
+        let toolDefs: [(symbol: String, label: String, tip: String, key: String)] = [
+            ("cursorarrow", "↖", "選択/移動", "V"),
+            ("arrow.right", "→", "矢印", "A"),
+            ("rectangle", "□", "四角形", "R"),
+            ("circle", "○", "楕円", "O"),
+            ("pencil", "ペン", "ペン", "P"),
+            ("highlighter", "蛍光", "蛍光ペン", "H"),
+            ("textformat", "T", "テキスト", "T"),
         ]
         let tools = NSSegmentedControl()
         tools.segmentCount = toolDefs.count
@@ -729,9 +749,10 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
             } else {
                 tools.setLabel(d.label, forSegment: i)
             }
-            tools.setToolTip(d.tip, forSegment: i)
+            tools.setToolTip("\(d.tip) (\(d.key))", forSegment: i)
         }
         tools.selectedSegment = Tool.arrow.rawValue
+        toolsControl = tools
         stack.addArrangedSubview(tools)
 
         // Color swatches
