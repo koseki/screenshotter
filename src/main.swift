@@ -109,6 +109,7 @@ final class AnnotationView: NSView, NSTextFieldDelegate {
     var currentTool: Tool = .arrow
     var currentColor: NSColor = .systemRed
     var currentLineWidth: CGFloat = 4
+    var onCopy: (() -> Void)?
 
     private var editingField: NSTextField?
     private var editingOrigin: NSPoint = .zero
@@ -220,10 +221,20 @@ final class AnnotationView: NSView, NSTextFieldDelegate {
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if event.modifierFlags.contains(.command),
-           event.charactersIgnoringModifiers?.lowercased() == "z" {
-            undo()
-            return true
+        if event.modifierFlags.contains(.command) {
+            switch event.charactersIgnoringModifiers?.lowercased() {
+            case "z":
+                undo()
+                return true
+            case "w":
+                window?.performClose(nil)
+                return true
+            case "c":
+                onCopy?()
+                return true
+            default:
+                break
+            }
         }
         return super.performKeyEquivalent(with: event)
     }
@@ -307,6 +318,7 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
         window.contentView = content
         window.center()
         window.makeFirstResponder(annotationView)
+        annotationView.onCopy = { [weak self] in self?.copyAction() }
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -368,7 +380,7 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
         }
         stack.addArrangedSubview(makeButton("元に戻す ⌘Z", #selector(undoAction)))
         stack.addArrangedSubview(makeButton("全消去", #selector(clearAction)))
-        stack.addArrangedSubview(makeButton("コピー", #selector(copyAction)))
+        stack.addArrangedSubview(makeButton("コピー ⌘C", #selector(copyAction)))
         let save = makeButton("保存…", #selector(saveAction))
         save.keyEquivalent = "\r"
         stack.addArrangedSubview(save)
