@@ -127,6 +127,13 @@ enum SelectedObject: Equatable {
     case annotation(Int)
 }
 
+// An object copied with ⌘C, ready to paste with ⌘V. Static, so it can be
+// pasted into any preview window.
+enum CopiedObject {
+    case annotation(Annotation)
+    case tile(ImageTile)
+}
+
 func drawArrow(from p1: NSPoint, to p2: NSPoint, lineWidth: CGFloat, color: NSColor) {
     color.setStroke()
     color.setFill()
@@ -176,9 +183,12 @@ final class AnnotationView: NSView, NSTextFieldDelegate {
     }
     var currentColor: NSColor = .systemRed
     var currentLineWidth: CGFloat = 4
-    var onCopy: (() -> Void)?
     var onCanvasResized: (() -> Void)?
     var onToolChanged: ((Tool) -> Void)?
+    var onCopyImage: (() -> Void)?   // ⌘C fallback when nothing is selected
+    // Called when the selection changes; passes the slider value (1...16) for
+    // the selected object's size, or nil if nothing resizable is selected.
+    var onSelectionChanged: ((CGFloat?) -> Void)?
 
     // Single-key tool shortcuts (industry-standard layout).
     static let toolKeyMap: [String: Tool] = [
@@ -189,7 +199,9 @@ final class AnnotationView: NSView, NSTextFieldDelegate {
     // Controller sizes the window from this.
     var pixelSize: NSSize { canvasSize }
 
-    private var selection: SelectedObject?
+    private var selection: SelectedObject? {
+        didSet { onSelectionChanged?(selection.flatMap(sliderValue(for:))) }
+    }
     private var dragAnchor: NSPoint?
     private var dragTileSnapshot: NSRect?
     private var dragAnnSnapshot: Annotation?
@@ -313,6 +325,31 @@ final class AnnotationView: NSView, NSTextFieldDelegate {
         var r = a
         r.points = a.points.map { NSPoint(x: $0.x + dx, y: $0.y + dy) }
         return r
+    }
+
+    // The slider value (1...16) representing a selected object's current size:
+    // text uses font size (÷6, matching how new text is created), shapes use
+    // line width. Image tiles are not resized by the slider.
+    private func sliderValue(for sel: SelectedObject) -> CGFloat? {
+        guard case .annotation(let i) = sel, annotations.indices.contains(i) else { return nil }
+        let a = annotations[i]
+        let v = (a.tool == .text) ? a.fontSize / 6 : a.lineWidth
+        return min(max(v, 1), 16)
+    }
+
+    // Apply the slider: resize the selected annotation if one is selected,
+    // otherwise set the default size for new annotations.
+    func applySliderValue(_ v: CGFloat) {
+        if case .annotation(let i)? = selection, annotations.indices.contains(i) {
+            if annotations[i].tool == .text {
+                annotations[i].fontSize = max(18, v * 6)
+            } else {
+                annotations[i].lineWidth = v
+            }
+            needsDisplay = true
+        } else {
+            currentLineWidth = v
+        }
     }
 
     // Normalize so the tiles' union starts at (0,0), and set canvasSize.
@@ -552,13 +589,51 @@ final class AnnotationView: NSView, NSTextFieldDelegate {
                 window?.performClose(nil)
                 return true
             case "c":
-                onCopy?()
+                copySelection()
+                return true
+            case "v":
+                pasteObject()
                 return true
             default:
                 break
             }
         }
         return super.performKeyEquivalent(with: event)
+    }
+
+    // Internal object clipboard (shared across windows), used by ⌘C / ⌘V.
+    private static var copied: CopiedObject?
+
+    func copySelection() {
+        guard let sel = selection else {
+            onCopyImage?()   // nothing selected → copy the whole image (old behavior)
+            return
+        }
+        switch sel {
+        case .annotation(let i):
+            if annotations.indices.contains(i) { AnnotationView.copied = .annotation(annotations[i]) }
+        case .tile(let i):
+            if tiles.indices.contains(i) { AnnotationView.copied = .tile(tiles[i]) }
+        }
+    }
+
+    func pasteObject() {
+        guard let obj = AnnotationView.copied else { return }
+        let off: CGFloat = 24   // offset the pasted copy down-right so it's visible
+        switch obj {
+        case .annotation(let a):
+            annotations.append(shifted(a, dx: off, dy: -off))
+            selection = .annotation(annotations.count - 1)
+        case .tile(let t):
+            tiles.append(ImageTile(image: t.image, frame: t.frame.offsetBy(dx: off, dy: -off)))
+            recomputeCanvas()
+            onCanvasResized?()
+            selection = .tile(tiles.count - 1)
+        }
+        // Switch to the select tool so the pasted object can be moved right away.
+        currentTool = .select
+        onToolChanged?(.select)
+        needsDisplay = true
     }
 
     private func deleteSelection() {
@@ -645,6 +720,7 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
     private let toolbarH: CGFloat = 48
     private var toolbarView: NSView!
     private weak var toolsControl: NSSegmentedControl?
+    private weak var widthSlider: NSSlider?
 
     // Fit display size within the visible screen area (minus title bar,
     // toolbar and a margin) so the OS never shrinks an oversized window,
@@ -688,10 +764,13 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
         window.contentView = content
         window.center()
         window.makeFirstResponder(annotationView)
-        annotationView.onCopy = { [weak self] in self?.copyAction() }
         annotationView.onCanvasResized = { [weak self] in self?.resizeForContent() }
+        annotationView.onCopyImage = { [weak self] in self?.copyAction() }
         annotationView.onToolChanged = { [weak self] tool in
             self?.toolsControl?.selectedSegment = tool.rawValue
+        }
+        annotationView.onSelectionChanged = { [weak self] value in
+            if let v = value { self?.widthSlider?.doubleValue = Double(v) }
         }
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -782,6 +861,7 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
         let slider = NSSlider(value: 4, minValue: 1, maxValue: 16,
                               target: self, action: #selector(widthChanged(_:)))
         slider.widthAnchor.constraint(equalToConstant: 80).isActive = true
+        widthSlider = slider
         stack.addArrangedSubview(slider)
 
         stack.addArrangedSubview(NSView()) // flexible spacer
@@ -793,7 +873,7 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
         }
         stack.addArrangedSubview(makeButton("元に戻す ⌘Z", #selector(undoAction)))
         stack.addArrangedSubview(makeButton("全消去", #selector(clearAction)))
-        stack.addArrangedSubview(makeButton("コピー ⌘C", #selector(copyAction)))
+        stack.addArrangedSubview(makeButton("コピー", #selector(copyAction)))
         let save = makeButton("保存…", #selector(saveAction))
         save.keyEquivalent = "\r"
         stack.addArrangedSubview(save)
@@ -819,7 +899,7 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
     }
     @objc private func widthChanged(_ sender: NSSlider) {
         annotationView.commitTextEditing()
-        annotationView.currentLineWidth = CGFloat(sender.doubleValue)
+        annotationView.applySliderValue(CGFloat(sender.doubleValue))
     }
     @objc private func undoAction() { annotationView.undo() }
     @objc private func clearAction() { annotationView.clearAll() }
