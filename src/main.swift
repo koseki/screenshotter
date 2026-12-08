@@ -76,11 +76,28 @@ func drawAnnotation(_ a: Annotation, scale: CGFloat, translate: NSPoint = .zero)
     case .text:
         guard let origin = a.points.first, !a.text.isEmpty else { return }
         let font = textAnnotationFont(ofSize: a.fontSize * scale)
-        let attrs: [NSAttributedString.Key: Any] = [
+        let base = P(origin)
+        let str = a.text as NSString
+        // Pass 1: a white outline (halo) plus a subtle drop shadow, so the text
+        // stays legible even on a same-colored background. strokeWidth is a
+        // percentage of the font size (negative = fill + stroke), so it scales
+        // with the font and stays consistent on screen and in the export.
+        let shadow = NSShadow()
+        shadow.shadowOffset = NSSize(width: 0, height: -0.5 * scale)
+        shadow.shadowBlurRadius = 0.75 * scale
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.55)
+        str.draw(at: base, withAttributes: [
+            .font: font,
+            .foregroundColor: NSColor.white,
+            .strokeColor: NSColor.white,
+            .strokeWidth: -16.0,
+            .shadow: shadow
+        ])
+        // Pass 2: the colored text on top (no stroke / no shadow).
+        str.draw(at: base, withAttributes: [
             .font: font,
             .foregroundColor: color
-        ]
-        a.text.draw(at: P(origin), withAttributes: attrs)
+        ])
     }
 }
 
@@ -268,7 +285,10 @@ final class AnnotationView: NSView, NSTextFieldDelegate {
             guard let o = a.points.first else { return .zero }
             let size = (a.text as NSString).size(withAttributes:
                 [.font: textAnnotationFont(ofSize: a.fontSize)])
-            return NSRect(x: o.x, y: o.y, width: max(size.width, 8), height: max(size.height, 8))
+            // Pad for the white outline + drop shadow drawn around the text.
+            let pad = a.fontSize * 0.1 + 2
+            return NSRect(x: o.x - pad, y: o.y - pad,
+                          width: max(size.width, 8) + 2 * pad, height: max(size.height, 8) + 2 * pad)
         default:
             guard let f = a.points.first else { return .zero }
             var minX = f.x, minY = f.y, maxX = f.x, maxY = f.y
