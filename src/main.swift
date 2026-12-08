@@ -123,6 +123,7 @@ final class AnnotationView: NSView, NSTextFieldDelegate {
 
     private var editingField: NSTextField?
     private var editingOrigin: NSPoint = .zero
+    private var textJustEnded = false
 
     init(image: NSImage, pixelSize: NSSize, frame: NSRect) {
         self.image = image
@@ -163,7 +164,13 @@ final class AnnotationView: NSView, NSTextFieldDelegate {
     // Mouse handling
 
     override func mouseDown(with event: NSEvent) {
+        // If a text field is open, this click should just close it — not also
+        // start a new annotation. `textJustEnded` covers the case where losing
+        // focus already committed the field before this mouseDown ran.
+        let wasEditing = editingField != nil || textJustEnded
         commitTextEditing()
+        if wasEditing { return }
+
         let raw = convert(event.locationInWindow, from: nil)
         guard imageRect.contains(raw) else { return }
         let p = clamp(raw)
@@ -217,7 +224,7 @@ final class AnnotationView: NSView, NSTextFieldDelegate {
         editingOrigin = p
     }
 
-    private func commitTextEditing() {
+    func commitTextEditing() {
         guard let field = editingField else { return }
         let text = field.stringValue
         if !text.isEmpty {
@@ -229,11 +236,26 @@ final class AnnotationView: NSView, NSTextFieldDelegate {
         }
         field.removeFromSuperview()
         editingField = nil
+        window?.makeFirstResponder(self)
         needsDisplay = true
     }
 
     func controlTextDidEndEditing(_ obj: Notification) {
         commitTextEditing()
+        // Mark that a field was just closed, so a click that caused the focus
+        // loss doesn't open a new field in the same event. Reset next runloop.
+        textJustEnded = true
+        DispatchQueue.main.async { [weak self] in self?.textJustEnded = false }
+    }
+
+    // Esc and Enter while editing text → commit and close the field.
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        if selector == #selector(NSResponder.cancelOperation(_:))
+            || selector == #selector(NSResponder.insertNewline(_:)) {
+            commitTextEditing()
+            return true
+        }
+        return false
     }
 
     // Keyboard
@@ -271,6 +293,8 @@ final class AnnotationView: NSView, NSTextFieldDelegate {
     }
 
     func clearAll() {
+        editingField?.removeFromSuperview()
+        editingField = nil
         annotations.removeAll()
         needsDisplay = true
     }
@@ -426,9 +450,11 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
     private var colorButtons: [NSButton] = []
 
     @objc private func toolChanged(_ sender: NSSegmentedControl) {
+        annotationView.commitTextEditing()
         if let t = Tool(rawValue: sender.selectedSegment) { annotationView.currentTool = t }
     }
     @objc private func colorChanged(_ sender: NSButton) {
+        annotationView.commitTextEditing()
         annotationView.currentColor = colors[sender.tag]
         for (i, b) in colorButtons.enumerated() {
             b.layer?.borderWidth = (i == sender.tag) ? 2 : 1
@@ -437,6 +463,7 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
         }
     }
     @objc private func widthChanged(_ sender: NSSlider) {
+        annotationView.commitTextEditing()
         annotationView.currentLineWidth = CGFloat(sender.doubleValue)
     }
     @objc private func undoAction() { annotationView.undo() }
