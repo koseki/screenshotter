@@ -3,7 +3,7 @@ import Cocoa
 // MARK: - Annotation model
 
 enum Tool: Int {
-    case arrow, rect, ellipse, pen, highlighter, text
+    case select, arrow, rect, ellipse, pen, highlighter, text
 }
 
 struct Annotation {
@@ -17,14 +17,16 @@ struct Annotation {
 
 // MARK: - Drawing helpers (shared by on-screen view and export)
 
-func drawAnnotation(_ a: Annotation, scale: CGFloat, offset: NSPoint = .zero) {
+func drawAnnotation(_ a: Annotation, scale: CGFloat, translate: NSPoint = .zero) {
     let color = a.color
     let lw = a.lineWidth * scale
     func P(_ p: NSPoint) -> NSPoint {
-        NSPoint(x: (p.x - offset.x) * scale, y: (p.y - offset.y) * scale)
+        NSPoint(x: p.x * scale + translate.x, y: p.y * scale + translate.y)
     }
 
     switch a.tool {
+    case .select:
+        return
     case .pen, .highlighter:
         guard a.points.count > 1 else { return }
         let path = NSBezierPath()
@@ -75,6 +77,28 @@ func rectBetween(_ a: NSPoint, _ b: NSPoint) -> NSRect {
     NSRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(a.x - b.x), height: abs(a.y - b.y))
 }
 
+func distanceToSegment(_ p: NSPoint, _ a: NSPoint, _ b: NSPoint) -> CGFloat {
+    let dx = b.x - a.x, dy = b.y - a.y
+    let len2 = dx * dx + dy * dy
+    if len2 == 0 { return hypot(p.x - a.x, p.y - a.y) }
+    var t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2
+    t = max(0, min(1, t))
+    let proj = NSPoint(x: a.x + t * dx, y: a.y + t * dy)
+    return hypot(p.x - proj.x, p.y - proj.y)
+}
+
+// MARK: - Canvas objects
+
+struct ImageTile {
+    var image: NSImage
+    var frame: NSRect   // canvas coordinates (bottom-left origin)
+}
+
+enum SelectedObject: Equatable {
+    case tile(Int)
+    case annotation(Int)
+}
+
 func drawArrow(from p1: NSPoint, to p2: NSPoint, lineWidth: CGFloat, color: NSColor) {
     color.setStroke()
     color.setFill()
@@ -111,72 +135,228 @@ func drawArrow(from p1: NSPoint, to p2: NSPoint, lineWidth: CGFloat, color: NSCo
 // MARK: - Annotation view
 
 final class AnnotationView: NSView, NSTextFieldDelegate {
-    private(set) var image: NSImage
-    private(set) var pixelSize: NSSize
+    // Layered canvas model: image tiles (back) + annotations (front), all in
+    // canvas pixel coordinates (bottom-left origin). canvasSize is the union of
+    // the image tiles; it is recomputed on append / tile move / tile delete.
+    private(set) var tiles: [ImageTile] = []
+    private(set) var canvasSize: NSSize = .zero
     var annotations: [Annotation] = []
     var current: Annotation?
 
-    var currentTool: Tool = .arrow
+    var currentTool: Tool = .arrow {
+        didSet { if currentTool != .select && selection != nil { selection = nil; needsDisplay = true } }
+    }
     var currentColor: NSColor = .systemRed
     var currentLineWidth: CGFloat = 4
     var onCopy: (() -> Void)?
+    var onCanvasResized: (() -> Void)?
+
+    // Controller sizes the window from this.
+    var pixelSize: NSSize { canvasSize }
+
+    private var selection: SelectedObject?
+    private var dragAnchor: NSPoint?
+    private var dragTileSnapshot: NSRect?
+    private var dragAnnSnapshot: Annotation?
+    private var didDragMove = false
 
     private var editingField: NSTextField?
     private var editingOrigin: NSPoint = .zero
+    private var editingFontCanvas: CGFloat = 24
     private var textJustEnded = false
 
     init(image: NSImage, pixelSize: NSSize, frame: NSRect) {
-        self.image = image
-        self.pixelSize = pixelSize
         super.init(frame: frame)
+        tiles = [ImageTile(image: image, frame: NSRect(origin: .zero, size: pixelSize))]
+        canvasSize = pixelSize
     }
     required init?(coder: NSCoder) { fatalError() }
 
     override var isFlipped: Bool { false }
     override var acceptsFirstResponder: Bool { true }
 
-    // The image is drawn aspect-fit (letterboxed) within bounds, so it is
-    // never distorted even when the view is wider/taller than the image
-    // (e.g. the window is forced wide by the toolbar). Annotation points are
-    // stored in view coordinates and map 1:1 onto this rect on screen.
+    // MARK: Canvas <-> view mapping (aspect-fit / letterbox)
+
     var imageRect: NSRect {
         let b = bounds
-        guard pixelSize.width > 0, pixelSize.height > 0, b.width > 0, b.height > 0 else { return b }
-        let s = min(b.width / pixelSize.width, b.height / pixelSize.height)
-        let w = pixelSize.width * s, h = pixelSize.height * s
+        guard canvasSize.width > 0, canvasSize.height > 0, b.width > 0, b.height > 0 else { return b }
+        let s = min(b.width / canvasSize.width, b.height / canvasSize.height)
+        let w = canvasSize.width * s, h = canvasSize.height * s
         return NSRect(x: (b.width - w) / 2, y: (b.height - h) / 2, width: w, height: h)
     }
 
-    private func clamp(_ p: NSPoint) -> NSPoint {
+    private var displayScale: CGFloat {
         let r = imageRect
-        return NSPoint(x: min(max(p.x, r.minX), r.maxX),
-                       y: min(max(p.y, r.minY), r.maxY))
+        return canvasSize.width > 0 ? r.width / canvasSize.width : 1
     }
+
+    private func toView(_ p: NSPoint) -> NSPoint {
+        let s = displayScale, o = imageRect.origin
+        return NSPoint(x: p.x * s + o.x, y: p.y * s + o.y)
+    }
+    private func toView(_ r: NSRect) -> NSRect {
+        let o = toView(r.origin), s = displayScale
+        return NSRect(x: o.x, y: o.y, width: r.width * s, height: r.height * s)
+    }
+    private func toCanvas(_ v: NSPoint) -> NSPoint {
+        let s = displayScale, o = imageRect.origin
+        guard s > 0 else { return .zero }
+        return NSPoint(x: (v.x - o.x) / s, y: (v.y - o.y) / s)
+    }
+    private func clampCanvas(_ p: NSPoint) -> NSPoint {
+        NSPoint(x: min(max(p.x, 0), canvasSize.width),
+                y: min(max(p.y, 0), canvasSize.height))
+    }
+
+    // MARK: Drawing
 
     override func draw(_ dirtyRect: NSRect) {
         NSColor.windowBackgroundColor.setFill()
         bounds.fill()
-        image.draw(in: imageRect)
-        for a in annotations { drawAnnotation(a, scale: 1) }
-        if let c = current { drawAnnotation(c, scale: 1) }
+        for t in tiles { t.image.draw(in: toView(t.frame)) }
+        let sc = displayScale, tr = imageRect.origin
+        for a in annotations { drawAnnotation(a, scale: sc, translate: tr) }
+        if let c = current { drawAnnotation(c, scale: sc, translate: tr) }
+        drawSelection()
     }
 
-    // Mouse handling
+    private func drawSelection() {
+        guard let sel = selection else { return }
+        let cr: NSRect
+        switch sel {
+        case .tile(let i):
+            guard tiles.indices.contains(i) else { return }
+            cr = tiles[i].frame
+        case .annotation(let i):
+            guard annotations.indices.contains(i) else { return }
+            cr = annotationBounds(annotations[i])
+        }
+        let vr = toView(cr).insetBy(dx: -3, dy: -3)
+        let path = NSBezierPath(rect: vr)
+        path.lineWidth = 1.5
+        path.setLineDash([5, 3], count: 2, phase: 0)
+        NSColor.controlAccentColor.setStroke()
+        path.stroke()
+    }
+
+    // MARK: Geometry helpers
+
+    private func tilesUnion() -> NSRect {
+        guard let first = tiles.first else { return .zero }
+        var r = first.frame
+        for t in tiles.dropFirst() { r = r.union(t.frame) }
+        return r
+    }
+
+    func annotationBounds(_ a: Annotation) -> NSRect {
+        switch a.tool {
+        case .select:
+            return .zero
+        case .text:
+            guard let o = a.points.first else { return .zero }
+            let size = (a.text as NSString).size(withAttributes:
+                [.font: NSFont.systemFont(ofSize: a.fontSize, weight: .semibold)])
+            return NSRect(x: o.x, y: o.y, width: max(size.width, 8), height: max(size.height, 8))
+        default:
+            guard let f = a.points.first else { return .zero }
+            var minX = f.x, minY = f.y, maxX = f.x, maxY = f.y
+            for p in a.points {
+                minX = min(minX, p.x); minY = min(minY, p.y)
+                maxX = max(maxX, p.x); maxY = max(maxY, p.y)
+            }
+            let pad = a.lineWidth + (a.tool == .arrow ? max(14, a.lineWidth * 4.5) : 0)
+            return NSRect(x: minX - pad, y: minY - pad,
+                          width: (maxX - minX) + 2 * pad, height: (maxY - minY) + 2 * pad)
+        }
+    }
+
+    private func shifted(_ a: Annotation, dx: CGFloat, dy: CGFloat) -> Annotation {
+        var r = a
+        r.points = a.points.map { NSPoint(x: $0.x + dx, y: $0.y + dy) }
+        return r
+    }
+
+    // Normalize so the tiles' union starts at (0,0), and set canvasSize.
+    private func recomputeCanvas() {
+        let u = tilesUnion()
+        let dx = -u.minX, dy = -u.minY
+        if dx != 0 || dy != 0 {
+            for i in tiles.indices { tiles[i].frame = tiles[i].frame.offsetBy(dx: dx, dy: dy) }
+            for i in annotations.indices { annotations[i] = shifted(annotations[i], dx: dx, dy: dy) }
+        }
+        canvasSize = NSSize(width: u.width, height: u.height)
+    }
+
+    // Bounding box of everything (tiles + annotations) for export.
+    private func contentBounds() -> NSRect {
+        var r = tilesUnion()
+        for a in annotations { r = r.union(annotationBounds(a)) }
+        if r.width <= 0 || r.height <= 0 {
+            return NSRect(origin: .zero, size: canvasSize)
+        }
+        return r
+    }
+
+    // MARK: Hit testing
+
+    private func objectAt(_ p: NSPoint) -> SelectedObject? {
+        let tol = 8 / max(displayScale, 0.0001)
+        for i in annotations.indices.reversed() {
+            if annotationHit(annotations[i], p, tol: tol) { return .annotation(i) }
+        }
+        for i in tiles.indices.reversed() {
+            if tiles[i].frame.insetBy(dx: -2, dy: -2).contains(p) { return .tile(i) }
+        }
+        return nil
+    }
+
+    private func annotationHit(_ a: Annotation, _ p: NSPoint, tol: CGFloat) -> Bool {
+        switch a.tool {
+        case .select:
+            return false
+        case .rect, .ellipse, .text:
+            return annotationBounds(a).insetBy(dx: -tol, dy: -tol).contains(p)
+        case .arrow:
+            guard a.points.count >= 2 else { return false }
+            return distanceToSegment(p, a.points[0], a.points[1]) <= tol + a.lineWidth
+        case .pen, .highlighter:
+            guard a.points.count >= 2 else { return false }
+            for i in 0..<(a.points.count - 1) {
+                if distanceToSegment(p, a.points[i], a.points[i + 1]) <= tol + a.lineWidth { return true }
+            }
+            return false
+        }
+    }
+
+    // MARK: Mouse handling
 
     override func mouseDown(with event: NSEvent) {
-        // If a text field is open, this click should just close it — not also
-        // start a new annotation. `textJustEnded` covers the case where losing
-        // focus already committed the field before this mouseDown ran.
         let wasEditing = editingField != nil || textJustEnded
         commitTextEditing()
+        let view = convert(event.locationInWindow, from: nil)
+        let cp = toCanvas(view)
+
+        if currentTool == .select {
+            if let sel = objectAt(cp) {
+                selection = sel
+                dragAnchor = cp
+                didDragMove = false
+                switch sel {
+                case .tile(let i): dragTileSnapshot = tiles[i].frame
+                case .annotation(let i): dragAnnSnapshot = annotations[i]
+                }
+            } else {
+                selection = nil
+            }
+            needsDisplay = true
+            return
+        }
+
         if wasEditing { return }
-
-        let raw = convert(event.locationInWindow, from: nil)
-        guard imageRect.contains(raw) else { return }
-        let p = clamp(raw)
-
+        guard imageRect.contains(view) else { return }
+        let p = clampCanvas(cp)
         if currentTool == .text {
-            beginTextEditing(at: p)
+            beginTextEditing(atCanvas: p)
             return
         }
         current = Annotation(tool: currentTool, color: currentColor,
@@ -184,8 +364,28 @@ final class AnnotationView: NSView, NSTextFieldDelegate {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        let cp = toCanvas(convert(event.locationInWindow, from: nil))
+
+        if currentTool == .select {
+            guard let anchor = dragAnchor, let sel = selection else { return }
+            let dx = cp.x - anchor.x, dy = cp.y - anchor.y
+            if abs(dx) > 0.5 || abs(dy) > 0.5 { didDragMove = true }
+            switch sel {
+            case .tile(let i):
+                if let s = dragTileSnapshot, tiles.indices.contains(i) {
+                    tiles[i].frame = s.offsetBy(dx: dx, dy: dy)
+                }
+            case .annotation(let i):
+                if let s = dragAnnSnapshot, annotations.indices.contains(i) {
+                    annotations[i] = shifted(s, dx: dx, dy: dy)
+                }
+            }
+            needsDisplay = true
+            return
+        }
+
         guard current != nil else { return }
-        let p = clamp(convert(event.locationInWindow, from: nil))
+        let p = clampCanvas(cp)
         if currentTool == .pen || currentTool == .highlighter {
             current?.points.append(p)
         } else {
@@ -195,23 +395,39 @@ final class AnnotationView: NSView, NSTextFieldDelegate {
     }
 
     override func mouseUp(with event: NSEvent) {
+        if currentTool == .select {
+            let movedTile: Bool = { if case .tile = selection { return didDragMove } else { return false } }()
+            dragAnchor = nil
+            dragTileSnapshot = nil
+            dragAnnSnapshot = nil
+            if movedTile {
+                recomputeCanvas()
+                onCanvasResized?()
+            }
+            needsDisplay = true
+            return
+        }
+
         guard let c = current else { return }
         current = nil
-        // discard tiny/empty shapes
+        let minLen = 3 / max(displayScale, 0.0001)
         if c.tool == .pen || c.tool == .highlighter {
             if c.points.count > 1 { annotations.append(c) }
         } else if c.points.count >= 2 {
             let d = hypot(c.points[0].x - c.points[1].x, c.points[0].y - c.points[1].y)
-            if d > 3 { annotations.append(c) }
+            if d > minLen { annotations.append(c) }
         }
         needsDisplay = true
     }
 
-    // Text editing
+    // MARK: Text editing
 
-    private func beginTextEditing(at p: NSPoint) {
-        let field = NSTextField(frame: NSRect(x: p.x, y: p.y, width: 220, height: currentLineWidth * 6 + 20))
-        field.font = NSFont.systemFont(ofSize: max(18, currentLineWidth * 6), weight: .semibold)
+    private func beginTextEditing(atCanvas p: NSPoint) {
+        let fontCanvas = max(18, currentLineWidth * 6)
+        let fontView = fontCanvas * displayScale
+        let v = toView(p)
+        let field = NSTextField(frame: NSRect(x: v.x, y: v.y, width: 240, height: fontView + 12))
+        field.font = NSFont.systemFont(ofSize: fontView, weight: .semibold)
         field.textColor = currentColor
         field.backgroundColor = NSColor.white.withAlphaComponent(0.85)
         field.isBordered = true
@@ -222,33 +438,34 @@ final class AnnotationView: NSView, NSTextFieldDelegate {
         window?.makeFirstResponder(field)
         editingField = field
         editingOrigin = p
+        editingFontCanvas = fontCanvas
     }
 
     func commitTextEditing() {
         guard let field = editingField else { return }
+        // Clear the reference FIRST: removeFromSuperview() makes the field
+        // resign first responder, which re-enters this method via
+        // controlTextDidEndEditing. Without this, the text is added twice.
+        editingField = nil
         let text = field.stringValue
         if !text.isEmpty {
             var a = Annotation(tool: .text, color: currentColor,
                                lineWidth: currentLineWidth, points: [editingOrigin])
             a.text = text
-            a.fontSize = max(18, currentLineWidth * 6)
+            a.fontSize = editingFontCanvas
             annotations.append(a)
         }
         field.removeFromSuperview()
-        editingField = nil
         window?.makeFirstResponder(self)
         needsDisplay = true
     }
 
     func controlTextDidEndEditing(_ obj: Notification) {
         commitTextEditing()
-        // Mark that a field was just closed, so a click that caused the focus
-        // loss doesn't open a new field in the same event. Reset next runloop.
         textJustEnded = true
         DispatchQueue.main.async { [weak self] in self?.textJustEnded = false }
     }
 
-    // Esc and Enter while editing text → commit and close the field.
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
         if selector == #selector(NSResponder.cancelOperation(_:))
             || selector == #selector(NSResponder.insertNewline(_:)) {
@@ -258,11 +475,16 @@ final class AnnotationView: NSView, NSTextFieldDelegate {
         return false
     }
 
-    // Keyboard
+    // MARK: Keyboard
 
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53 { // Esc
+            if selection != nil { selection = nil; needsDisplay = true; return }
             window?.performClose(nil)
+            return
+        }
+        if event.keyCode == 51 || event.keyCode == 117 { // Delete / forward-delete
+            deleteSelection()
             return
         }
         super.keyDown(with: event)
@@ -287,24 +509,41 @@ final class AnnotationView: NSView, NSTextFieldDelegate {
         return super.performKeyEquivalent(with: event)
     }
 
+    private func deleteSelection() {
+        guard let sel = selection else { return }
+        switch sel {
+        case .annotation(let i):
+            if annotations.indices.contains(i) { annotations.remove(at: i) }
+        case .tile(let i):
+            guard tiles.count > 1, tiles.indices.contains(i) else { return } // keep at least one tile
+            tiles.remove(at: i)
+            recomputeCanvas()
+            onCanvasResized?()
+        }
+        selection = nil
+        needsDisplay = true
+    }
+
     func undo() {
         if editingField != nil { commitTextEditing(); return }
+        selection = nil
         if !annotations.isEmpty { annotations.removeLast(); needsDisplay = true }
     }
 
     func clearAll() {
         editingField?.removeFromSuperview()
         editingField = nil
+        selection = nil
         annotations.removeAll()
         needsDisplay = true
     }
 
-    // Export: render base image + annotations at full pixel resolution
+    // MARK: Export
 
     func renderComposite() -> NSBitmapImageRep? {
         commitTextEditing()
-        let pw = Int(pixelSize.width.rounded())
-        let ph = Int(pixelSize.height.rounded())
+        let b = contentBounds()
+        let pw = Int(b.width.rounded()), ph = Int(b.height.rounded())
         guard pw > 0, ph > 0,
               let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pw, pixelsHigh: ph,
                                          bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
@@ -315,10 +554,13 @@ final class AnnotationView: NSView, NSTextFieldDelegate {
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = ctx
         ctx.imageInterpolation = .high
-        image.draw(in: NSRect(x: 0, y: 0, width: pw, height: ph))
-        let r = imageRect
-        let scale = r.width > 0 ? pixelSize.width / r.width : 1
-        for a in annotations { drawAnnotation(a, scale: scale, offset: r.origin) }
+        NSColor.white.setFill()
+        NSRect(x: 0, y: 0, width: pw, height: ph).fill()
+        let tr = NSPoint(x: -b.minX, y: -b.minY)
+        for t in tiles {
+            t.image.draw(in: t.frame.offsetBy(dx: tr.x, dy: tr.y))
+        }
+        for a in annotations { drawAnnotation(a, scale: 1, translate: tr) }
         NSGraphicsContext.restoreGraphicsState()
         return rep
     }
@@ -327,43 +569,17 @@ final class AnnotationView: NSView, NSTextFieldDelegate {
         renderComposite()?.representation(using: .png, properties: [:])
     }
 
-    // Combine a newly captured image below the current content. The existing
-    // content (base image + annotations) is flattened into the new base image,
-    // so there are no coordinate-mapping issues. Images are centered
-    // horizontally when their widths differ.
+    // Place a newly captured image below the current content as a new layer
+    // (horizontally centered under the existing content). The user can then
+    // drag it with the select tool.
     func appendBelow(_ newImage: NSImage, pixelSize newPx: NSSize) {
-        guard let topRep = renderComposite() else { return }
-        let topImg = NSImage(size: NSSize(width: topRep.pixelsWide, height: topRep.pixelsHigh))
-        topImg.addRepresentation(topRep)
-        let topPx = pixelSize
-
-        let w = max(topPx.width, newPx.width)
-        let h = topPx.height + newPx.height
-        let pw = Int(w.rounded()), ph = Int(h.rounded())
-        guard pw > 0, ph > 0,
-              let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pw, pixelsHigh: ph,
-                                         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
-                                         isPlanar: false, colorSpaceName: .deviceRGB,
-                                         bytesPerRow: 0, bitsPerPixel: 0) else { return }
-        rep.size = NSSize(width: pw, height: ph)
-        guard let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return }
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = ctx
-        ctx.imageInterpolation = .high
-        NSColor.white.setFill()
-        NSRect(x: 0, y: 0, width: pw, height: ph).fill()
-        // Non-flipped: y=0 is the bottom, so the new image goes at the bottom.
-        newImage.draw(in: NSRect(x: (w - newPx.width) / 2, y: 0,
-                                 width: newPx.width, height: newPx.height))
-        topImg.draw(in: NSRect(x: (w - topPx.width) / 2, y: newPx.height,
-                               width: topPx.width, height: topPx.height))
-        NSGraphicsContext.restoreGraphicsState()
-
-        let combined = NSImage(size: NSSize(width: pw, height: ph))
-        combined.addRepresentation(rep)
-        image = combined
-        pixelSize = NSSize(width: pw, height: ph)
-        annotations.removeAll()
+        commitTextEditing()
+        selection = nil
+        let u = tilesUnion()
+        let x = u.midX - newPx.width / 2
+        let y = u.minY - newPx.height
+        tiles.append(ImageTile(image: newImage, frame: NSRect(x: x, y: y, width: newPx.width, height: newPx.height)))
+        recomputeCanvas()
         needsDisplay = true
     }
 }
@@ -420,6 +636,7 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
         window.center()
         window.makeFirstResponder(annotationView)
         annotationView.onCopy = { [weak self] in self?.copyAction() }
+        annotationView.onCanvasResized = { [weak self] in self?.resizeForContent() }
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -454,11 +671,11 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
         stack.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
         stack.autoresizingMask = [.width, .height]
 
-        // Tool selector
-        let tools = NSSegmentedControl(labels: ["矢印", "□", "○", "ペン", "蛍光", "T"],
+        // Tool selector ("↖" = select/move)
+        let tools = NSSegmentedControl(labels: ["↖", "矢印", "□", "○", "ペン", "蛍光", "T"],
                                        trackingMode: .selectOne,
                                        target: self, action: #selector(toolChanged(_:)))
-        tools.selectedSegment = 0
+        tools.selectedSegment = Tool.arrow.rawValue
         stack.addArrangedSubview(tools)
 
         // Color swatches
