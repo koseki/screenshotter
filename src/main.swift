@@ -111,8 +111,8 @@ func drawArrow(from p1: NSPoint, to p2: NSPoint, lineWidth: CGFloat, color: NSCo
 // MARK: - Annotation view
 
 final class AnnotationView: NSView, NSTextFieldDelegate {
-    let image: NSImage
-    let pixelSize: NSSize
+    private(set) var image: NSImage
+    private(set) var pixelSize: NSSize
     var annotations: [Annotation] = []
     var current: Annotation?
 
@@ -326,6 +326,46 @@ final class AnnotationView: NSView, NSTextFieldDelegate {
     func compositePNG() -> Data? {
         renderComposite()?.representation(using: .png, properties: [:])
     }
+
+    // Combine a newly captured image below the current content. The existing
+    // content (base image + annotations) is flattened into the new base image,
+    // so there are no coordinate-mapping issues. Images are centered
+    // horizontally when their widths differ.
+    func appendBelow(_ newImage: NSImage, pixelSize newPx: NSSize) {
+        guard let topRep = renderComposite() else { return }
+        let topImg = NSImage(size: NSSize(width: topRep.pixelsWide, height: topRep.pixelsHigh))
+        topImg.addRepresentation(topRep)
+        let topPx = pixelSize
+
+        let w = max(topPx.width, newPx.width)
+        let h = topPx.height + newPx.height
+        let pw = Int(w.rounded()), ph = Int(h.rounded())
+        guard pw > 0, ph > 0,
+              let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pw, pixelsHigh: ph,
+                                         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                         isPlanar: false, colorSpaceName: .deviceRGB,
+                                         bytesPerRow: 0, bitsPerPixel: 0) else { return }
+        rep.size = NSSize(width: pw, height: ph)
+        guard let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = ctx
+        ctx.imageInterpolation = .high
+        NSColor.white.setFill()
+        NSRect(x: 0, y: 0, width: pw, height: ph).fill()
+        // Non-flipped: y=0 is the bottom, so the new image goes at the bottom.
+        newImage.draw(in: NSRect(x: (w - newPx.width) / 2, y: 0,
+                                 width: newPx.width, height: newPx.height))
+        topImg.draw(in: NSRect(x: (w - topPx.width) / 2, y: newPx.height,
+                               width: topPx.width, height: topPx.height))
+        NSGraphicsContext.restoreGraphicsState()
+
+        let combined = NSImage(size: NSSize(width: pw, height: ph))
+        combined.addRepresentation(rep)
+        image = combined
+        pixelSize = NSSize(width: pw, height: ph)
+        annotations.removeAll()
+        needsDisplay = true
+    }
 }
 
 // MARK: - Preview window controller
@@ -334,21 +374,26 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
     let annotationView: AnnotationView
     private let colors: [NSColor] = [.systemRed, .systemBlue, .systemGreen,
                                      .systemYellow, .black, .white]
+    private let toolbarH: CGFloat = 48
+    private var toolbarView: NSView!
 
-    init(image: NSImage, pixelSize: NSSize) {
-        let toolbarH: CGFloat = 48
-
-        // Fit display size within the visible screen area (minus title bar,
-        // toolbar and a margin) so the OS never shrinks an oversized window,
-        // which would squash the image and break its aspect ratio.
+    // Fit display size within the visible screen area (minus title bar,
+    // toolbar and a margin) so the OS never shrinks an oversized window,
+    // which would squash the image and break its aspect ratio.
+    private static func displaySize(for pixelSize: NSSize, toolbarH: CGFloat) -> NSSize {
         let vis = NSScreen.main?.visibleFrame.size ?? NSSize(width: 1440, height: 850)
         let titleBarH: CGFloat = 28
         let margin: CGFloat = 24
         let maxW = min(1300, vis.width - margin)
         let maxH = min(900, vis.height - toolbarH - titleBarH - margin)
         let r = min(maxW / pixelSize.width, maxH / pixelSize.height, 1.0)
-        let disp = NSSize(width: (pixelSize.width * r).rounded(),
-                          height: (pixelSize.height * r).rounded())
+        return NSSize(width: (pixelSize.width * r).rounded(),
+                      height: (pixelSize.height * r).rounded())
+    }
+
+    init(image: NSImage, pixelSize: NSSize) {
+        let toolbarH: CGFloat = 48
+        let disp = PreviewWindowController.displaySize(for: pixelSize, toolbarH: toolbarH)
 
         annotationView = AnnotationView(
             image: image, pixelSize: pixelSize,
@@ -366,12 +411,10 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
         let content = NSView(frame: contentRect)
         content.wantsLayer = true
         annotationView.frame = NSRect(x: 0, y: 0, width: disp.width, height: disp.height)
-        annotationView.autoresizingMask = [.width, .height]
         content.addSubview(annotationView)
 
-        let toolbar = buildToolbar(y: disp.height, width: disp.width, height: toolbarH)
-        toolbar.autoresizingMask = [.width, .minYMargin]
-        content.addSubview(toolbar)
+        toolbarView = buildToolbar(y: disp.height, width: disp.width, height: toolbarH)
+        content.addSubview(toolbarView)
 
         window.contentView = content
         window.center()
@@ -379,6 +422,24 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
         annotationView.onCopy = { [weak self] in self?.copyAction() }
     }
     required init?(coder: NSCoder) { fatalError() }
+
+    // Append a freshly captured image below the current content and resize
+    // the window to fit the new combined image.
+    func appendImage(_ image: NSImage, pixelSize: NSSize) {
+        annotationView.appendBelow(image, pixelSize: pixelSize)
+        resizeForContent()
+    }
+
+    private func resizeForContent() {
+        guard let window = window, let content = window.contentView else { return }
+        let disp = PreviewWindowController.displaySize(for: annotationView.pixelSize, toolbarH: toolbarH)
+        window.setContentSize(NSSize(width: disp.width, height: disp.height + toolbarH))
+        content.frame = NSRect(x: 0, y: 0, width: disp.width, height: disp.height + toolbarH)
+        annotationView.frame = NSRect(x: 0, y: 0, width: disp.width, height: disp.height)
+        toolbarView.frame = NSRect(x: 0, y: disp.height, width: disp.width, height: toolbarH)
+        window.center()
+        annotationView.needsDisplay = true
+    }
 
     private func buildToolbar(y: CGFloat, width: CGFloat, height: CGFloat) -> NSView {
         let bar = NSVisualEffectView(frame: NSRect(x: 0, y: y, width: width, height: height))
@@ -527,8 +588,13 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
 final class AppState {
     static let shared = AppState()
     private var controllers: Set<PreviewWindowController> = []
-    func keep(_ c: PreviewWindowController) { controllers.insert(c) }
-    func previewClosed(_ c: PreviewWindowController) { controllers.remove(c) }
+    // The window a new capture should be appended to (the most recent one).
+    private(set) weak var active: PreviewWindowController?
+    func keep(_ c: PreviewWindowController) { controllers.insert(c); active = c }
+    func previewClosed(_ c: PreviewWindowController) {
+        controllers.remove(c)
+        if active === c { active = controllers.first }
+    }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -565,32 +631,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func quit() { NSApp.terminate(nil) }
 
     private func capture(args: [String]) {
+        // If a preview window is open, append the next shot to it. Hide that
+        // window first so it isn't included in the capture.
+        let target = AppState.shared.active
+        let appending = (target?.window?.isVisible == true)
+
+        if appending {
+            target?.window?.orderOut(nil)
+            // Give the window a moment to leave the screen before capturing.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                self.runCapture(args: args, appendTo: target)
+            }
+        } else {
+            runCapture(args: args, appendTo: nil)
+        }
+    }
+
+    private func runCapture(args: [String], appendTo target: PreviewWindowController?) {
         let tmp = NSTemporaryDirectory() + "shot-\(UUID().uuidString).png"
         DispatchQueue.global().async {
             let task = Process()
             task.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
             task.arguments = args + [tmp]
-            do {
-                try task.run()
-                task.waitUntilExit()
-            } catch {
-                return
-            }
+            try? task.run()
+            task.waitUntilExit()
+
             let url = URL(fileURLWithPath: tmp)
-            guard let attrs = try? FileManager.default.attributesOfItem(atPath: tmp),
-                  let size = attrs[.size] as? Int, size > 0,
-                  let image = NSImage(contentsOf: url) else {
-                return // user cancelled
-            }
-            let px = pixelSizeOf(image)
-            DispatchQueue.main.async {
-                let c = PreviewWindowController(image: image, pixelSize: px)
-                AppState.shared.keep(c)
-                NSApp.activate(ignoringOtherApps: true)
-                c.showWindow(nil)
-                c.window?.makeKeyAndOrderFront(nil)
-            }
+            let data = try? Data(contentsOf: url)
             try? FileManager.default.removeItem(at: url)
+            let image = (data?.isEmpty == false) ? NSImage(data: data!) : nil
+
+            DispatchQueue.main.async {
+                guard let image = image else {
+                    // Cancelled or failed — just restore the hidden window.
+                    if let t = target {
+                        t.window?.makeKeyAndOrderFront(nil)
+                        NSApp.activate(ignoringOtherApps: true)
+                    }
+                    return
+                }
+                let px = pixelSizeOf(image)
+                if let t = target {
+                    t.appendImage(image, pixelSize: px)
+                    t.window?.makeKeyAndOrderFront(nil)
+                    NSApp.activate(ignoringOtherApps: true)
+                } else {
+                    let c = PreviewWindowController(image: image, pixelSize: px)
+                    AppState.shared.keep(c)
+                    NSApp.activate(ignoringOtherApps: true)
+                    c.showWindow(nil)
+                    c.window?.makeKeyAndOrderFront(nil)
+                }
+            }
         }
     }
 }
