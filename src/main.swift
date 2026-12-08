@@ -78,12 +78,6 @@ func rectBetween(_ a: NSPoint, _ b: NSPoint) -> NSRect {
 func drawArrow(from p1: NSPoint, to p2: NSPoint, lineWidth: CGFloat, color: NSColor) {
     color.setStroke()
     color.setFill()
-    let line = NSBezierPath()
-    line.lineWidth = lineWidth
-    line.lineCapStyle = .round
-    line.move(to: p1)
-    line.line(to: p2)
-    line.stroke()
 
     let angle = atan2(p2.y - p1.y, p2.x - p1.x)
     let headLength = max(14, lineWidth * 4.5)
@@ -92,6 +86,20 @@ func drawArrow(from p1: NSPoint, to p2: NSPoint, lineWidth: CGFloat, color: NSCo
                     y: p2.y - headLength * sin(angle - headAngle))
     let c = NSPoint(x: p2.x - headLength * cos(angle + headAngle),
                     y: p2.y - headLength * sin(angle + headAngle))
+
+    // End the shaft at the base of the arrowhead (not at the tip), so the
+    // rounded cap never pokes past the point. The triangle makes the tip.
+    let baseDist = headLength * cos(headAngle)
+    let baseMid = NSPoint(x: p2.x - baseDist * cos(angle),
+                          y: p2.y - baseDist * sin(angle))
+    let shaftEnd = hypot(p2.x - p1.x, p2.y - p1.y) > baseDist ? baseMid : p1
+    let line = NSBezierPath()
+    line.lineWidth = lineWidth
+    line.lineCapStyle = .round
+    line.move(to: p1)
+    line.line(to: shaftEnd)
+    line.stroke()
+
     let head = NSBezierPath()
     head.move(to: p2)
     head.line(to: b)
