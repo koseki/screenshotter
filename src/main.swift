@@ -843,7 +843,20 @@ final class AppState {
     private var controllers: Set<PreviewWindowController> = []
     // The window a new capture should be appended to (the most recent one).
     private(set) weak var active: PreviewWindowController?
-    func keep(_ c: PreviewWindowController) { controllers.insert(c); active = c }
+    // The most recent capture session, kept alive even after its window is
+    // closed, so "最後のキャプチャを開く" can reopen it with its full state.
+    private(set) var mostRecent: PreviewWindowController?
+
+    func keep(_ c: PreviewWindowController) {
+        controllers.insert(c)
+        active = c
+        mostRecent = c
+    }
+    func reopen(_ c: PreviewWindowController) {
+        controllers.insert(c)
+        active = c
+        mostRecent = c
+    }
     func previewClosed(_ c: PreviewWindowController) {
         controllers.remove(c)
         if active === c { active = controllers.first }
@@ -868,8 +881,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(makeItem("ウィンドウをキャプチャ", #selector(captureWindow), "2"))
         menu.addItem(makeItem("画面全体をキャプチャ", #selector(captureFull), "3"))
         menu.addItem(.separator())
+        menu.addItem(makeItem("最後のキャプチャを開く", #selector(openLastCapture), "o"))
+        menu.addItem(.separator())
         menu.addItem(makeItem("終了", #selector(quit), "q"))
         statusItem.menu = menu
+    }
+
+    @objc private func openLastCapture() {
+        guard let c = AppState.shared.mostRecent else { return }
+        AppState.shared.reopen(c)
+        NSApp.activate(ignoringOtherApps: true)
+        c.showWindow(nil)
+        c.window?.makeKeyAndOrderFront(nil)
+    }
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(openLastCapture) {
+            return AppState.shared.mostRecent != nil
+        }
+        return true
     }
 
     private func makeItem(_ title: String, _ action: Selector, _ key: String) -> NSMenuItem {
