@@ -17,6 +17,17 @@ struct Annotation {
 
 // MARK: - Drawing helpers (shared by on-screen view and export)
 
+// Font for text annotations. In Japanese environments use Hiragino Kaku Gothic
+// (ヒラギノ角ゴ, bundled with macOS); elsewhere fall back to the system font.
+func textAnnotationFont(ofSize size: CGFloat) -> NSFont {
+    if (Locale.preferredLanguages.first ?? "").hasPrefix("ja") {
+        for name in ["HiraginoSans-W6", "HiraKakuProN-W6"] {
+            if let f = NSFont(name: name, size: size) { return f }
+        }
+    }
+    return NSFont.systemFont(ofSize: size, weight: .semibold)
+}
+
 func drawAnnotation(_ a: Annotation, scale: CGFloat, translate: NSPoint = .zero) {
     let color = a.color
     let lw = a.lineWidth * scale
@@ -64,7 +75,7 @@ func drawAnnotation(_ a: Annotation, scale: CGFloat, translate: NSPoint = .zero)
 
     case .text:
         guard let origin = a.points.first, !a.text.isEmpty else { return }
-        let font = NSFont.systemFont(ofSize: a.fontSize * scale, weight: .semibold)
+        let font = textAnnotationFont(ofSize: a.fontSize * scale)
         let attrs: [NSAttributedString.Key: Any] = [
             .font: font,
             .foregroundColor: color
@@ -159,6 +170,7 @@ final class AnnotationView: NSView, NSTextFieldDelegate {
     private var dragTileSnapshot: NSRect?
     private var dragAnnSnapshot: Annotation?
     private var didDragMove = false
+    private var dragIsMove = false   // select tool, or ⌘ held at mouse-down
 
     private var editingField: NSTextField?
     private var editingOrigin: NSPoint = .zero
@@ -255,7 +267,7 @@ final class AnnotationView: NSView, NSTextFieldDelegate {
         case .text:
             guard let o = a.points.first else { return .zero }
             let size = (a.text as NSString).size(withAttributes:
-                [.font: NSFont.systemFont(ofSize: a.fontSize, weight: .semibold)])
+                [.font: textAnnotationFont(ofSize: a.fontSize)])
             return NSRect(x: o.x, y: o.y, width: max(size.width, 8), height: max(size.height, 8))
         default:
             guard let f = a.points.first else { return .zero }
@@ -336,7 +348,9 @@ final class AnnotationView: NSView, NSTextFieldDelegate {
         let view = convert(event.locationInWindow, from: nil)
         let cp = toCanvas(view)
 
-        if currentTool == .select {
+        // Select/move when the select tool is active OR ⌘ is held with any tool.
+        dragIsMove = (currentTool == .select) || event.modifierFlags.contains(.command)
+        if dragIsMove {
             if let sel = objectAt(cp) {
                 selection = sel
                 dragAnchor = cp
@@ -354,6 +368,7 @@ final class AnnotationView: NSView, NSTextFieldDelegate {
 
         if wasEditing { return }
         guard imageRect.contains(view) else { return }
+        if selection != nil { selection = nil }
         let p = clampCanvas(cp)
         if currentTool == .text {
             beginTextEditing(atCanvas: p)
@@ -366,7 +381,7 @@ final class AnnotationView: NSView, NSTextFieldDelegate {
     override func mouseDragged(with event: NSEvent) {
         let cp = toCanvas(convert(event.locationInWindow, from: nil))
 
-        if currentTool == .select {
+        if dragIsMove {
             guard let anchor = dragAnchor, let sel = selection else { return }
             let dx = cp.x - anchor.x, dy = cp.y - anchor.y
             if abs(dx) > 0.5 || abs(dy) > 0.5 { didDragMove = true }
@@ -395,7 +410,8 @@ final class AnnotationView: NSView, NSTextFieldDelegate {
     }
 
     override func mouseUp(with event: NSEvent) {
-        if currentTool == .select {
+        if dragIsMove {
+            dragIsMove = false
             let movedTile: Bool = { if case .tile = selection { return didDragMove } else { return false } }()
             dragAnchor = nil
             dragTileSnapshot = nil
@@ -427,7 +443,7 @@ final class AnnotationView: NSView, NSTextFieldDelegate {
         let fontView = fontCanvas * displayScale
         let v = toView(p)
         let field = NSTextField(frame: NSRect(x: v.x, y: v.y, width: 240, height: fontView + 12))
-        field.font = NSFont.systemFont(ofSize: fontView, weight: .semibold)
+        field.font = textAnnotationFont(ofSize: fontView)
         field.textColor = currentColor
         field.backgroundColor = NSColor.white.withAlphaComponent(0.85)
         field.isBordered = true
