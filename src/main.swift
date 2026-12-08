@@ -707,10 +707,30 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
         stack.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
         stack.autoresizingMask = [.width, .height]
 
-        // Tool selector ("↖" = select/move)
-        let tools = NSSegmentedControl(labels: ["↖", "矢印", "□", "○", "ペン", "蛍光", "T"],
-                                       trackingMode: .selectOne,
-                                       target: self, action: #selector(toolChanged(_:)))
+        // Tool selector (SF Symbols). Order matches the Tool enum.
+        let toolDefs: [(symbol: String, label: String, tip: String)] = [
+            ("cursorarrow", "↖", "選択/移動"),
+            ("arrow.right", "→", "矢印"),
+            ("rectangle", "□", "四角形"),
+            ("circle", "○", "楕円"),
+            ("pencil", "ペン", "ペン"),
+            ("highlighter", "蛍光", "蛍光ペン"),
+            ("textformat", "T", "テキスト"),
+        ]
+        let tools = NSSegmentedControl()
+        tools.segmentCount = toolDefs.count
+        tools.trackingMode = .selectOne
+        tools.target = self
+        tools.action = #selector(toolChanged(_:))
+        for (i, d) in toolDefs.enumerated() {
+            if let img = NSImage(systemSymbolName: d.symbol, accessibilityDescription: d.tip) {
+                tools.setImage(img, forSegment: i)
+                tools.setImageScaling(.scaleProportionallyDown, forSegment: i)
+            } else {
+                tools.setLabel(d.label, forSegment: i)
+            }
+            tools.setToolTip(d.tip, forSegment: i)
+        }
         tools.selectedSegment = Tool.arrow.rawValue
         stack.addArrangedSubview(tools)
 
