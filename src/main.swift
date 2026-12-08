@@ -1,0 +1,540 @@
+import Cocoa
+
+// MARK: - Annotation model
+
+enum Tool: Int {
+    case arrow, rect, ellipse, pen, highlighter, text
+}
+
+struct Annotation {
+    var tool: Tool
+    var color: NSColor
+    var lineWidth: CGFloat
+    var points: [NSPoint]      // pen/highlighter: full path; others: [start, end]; text: [origin]
+    var text: String = ""
+    var fontSize: CGFloat = 24
+}
+
+// MARK: - Drawing helpers (shared by on-screen view and export)
+
+func drawAnnotation(_ a: Annotation, scale: CGFloat) {
+    let color = a.color
+    let lw = a.lineWidth * scale
+    func P(_ p: NSPoint) -> NSPoint { NSPoint(x: p.x * scale, y: p.y * scale) }
+
+    switch a.tool {
+    case .pen, .highlighter:
+        guard a.points.count > 1 else { return }
+        let path = NSBezierPath()
+        path.lineWidth = lw
+        path.lineCapStyle = .round
+        path.lineJoinStyle = .round
+        path.move(to: P(a.points[0]))
+        for p in a.points.dropFirst() { path.line(to: P(p)) }
+        if a.tool == .highlighter {
+            color.withAlphaComponent(0.35).setStroke()
+        } else {
+            color.setStroke()
+        }
+        path.stroke()
+
+    case .rect:
+        guard a.points.count >= 2 else { return }
+        let r = rectBetween(P(a.points[0]), P(a.points[1]))
+        let path = NSBezierPath(rect: r)
+        path.lineWidth = lw
+        color.setStroke()
+        path.stroke()
+
+    case .ellipse:
+        guard a.points.count >= 2 else { return }
+        let r = rectBetween(P(a.points[0]), P(a.points[1]))
+        let path = NSBezierPath(ovalIn: r)
+        path.lineWidth = lw
+        color.setStroke()
+        path.stroke()
+
+    case .arrow:
+        guard a.points.count >= 2 else { return }
+        drawArrow(from: P(a.points[0]), to: P(a.points[1]), lineWidth: lw, color: color)
+
+    case .text:
+        guard let origin = a.points.first, !a.text.isEmpty else { return }
+        let font = NSFont.systemFont(ofSize: a.fontSize * scale, weight: .semibold)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: color
+        ]
+        a.text.draw(at: P(origin), withAttributes: attrs)
+    }
+}
+
+func rectBetween(_ a: NSPoint, _ b: NSPoint) -> NSRect {
+    NSRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(a.x - b.x), height: abs(a.y - b.y))
+}
+
+func drawArrow(from p1: NSPoint, to p2: NSPoint, lineWidth: CGFloat, color: NSColor) {
+    color.setStroke()
+    color.setFill()
+    let line = NSBezierPath()
+    line.lineWidth = lineWidth
+    line.lineCapStyle = .round
+    line.move(to: p1)
+    line.line(to: p2)
+    line.stroke()
+
+    let angle = atan2(p2.y - p1.y, p2.x - p1.x)
+    let headLength = max(14, lineWidth * 4.5)
+    let headAngle = CGFloat.pi / 7
+    let b = NSPoint(x: p2.x - headLength * cos(angle - headAngle),
+                    y: p2.y - headLength * sin(angle - headAngle))
+    let c = NSPoint(x: p2.x - headLength * cos(angle + headAngle),
+                    y: p2.y - headLength * sin(angle + headAngle))
+    let head = NSBezierPath()
+    head.move(to: p2)
+    head.line(to: b)
+    head.line(to: c)
+    head.close()
+    head.fill()
+}
+
+// MARK: - Annotation view
+
+final class AnnotationView: NSView, NSTextFieldDelegate {
+    let image: NSImage
+    let pixelSize: NSSize
+    var annotations: [Annotation] = []
+    var current: Annotation?
+
+    var currentTool: Tool = .arrow
+    var currentColor: NSColor = .systemRed
+    var currentLineWidth: CGFloat = 4
+
+    private var editingField: NSTextField?
+    private var editingOrigin: NSPoint = .zero
+
+    init(image: NSImage, pixelSize: NSSize, frame: NSRect) {
+        self.image = image
+        self.pixelSize = pixelSize
+        super.init(frame: frame)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var isFlipped: Bool { false }
+    override var acceptsFirstResponder: Bool { true }
+
+    private var exportScale: CGFloat {
+        guard bounds.width > 0 else { return 1 }
+        return pixelSize.width / bounds.width
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        image.draw(in: bounds)
+        for a in annotations { drawAnnotation(a, scale: 1) }
+        if let c = current { drawAnnotation(c, scale: 1) }
+    }
+
+    // Mouse handling
+
+    override func mouseDown(with event: NSEvent) {
+        commitTextEditing()
+        let p = convert(event.locationInWindow, from: nil)
+        guard bounds.contains(p) else { return }
+
+        if currentTool == .text {
+            beginTextEditing(at: p)
+            return
+        }
+        current = Annotation(tool: currentTool, color: currentColor,
+                             lineWidth: currentLineWidth, points: [p, p])
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard current != nil else { return }
+        let p = convert(event.locationInWindow, from: nil)
+        if currentTool == .pen || currentTool == .highlighter {
+            current?.points.append(p)
+        } else {
+            current?.points[1] = p
+        }
+        needsDisplay = true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard let c = current else { return }
+        current = nil
+        // discard tiny/empty shapes
+        if c.tool == .pen || c.tool == .highlighter {
+            if c.points.count > 1 { annotations.append(c) }
+        } else if c.points.count >= 2 {
+            let d = hypot(c.points[0].x - c.points[1].x, c.points[0].y - c.points[1].y)
+            if d > 3 { annotations.append(c) }
+        }
+        needsDisplay = true
+    }
+
+    // Text editing
+
+    private func beginTextEditing(at p: NSPoint) {
+        let field = NSTextField(frame: NSRect(x: p.x, y: p.y, width: 220, height: currentLineWidth * 6 + 20))
+        field.font = NSFont.systemFont(ofSize: max(18, currentLineWidth * 6), weight: .semibold)
+        field.textColor = currentColor
+        field.backgroundColor = NSColor.white.withAlphaComponent(0.85)
+        field.isBordered = true
+        field.focusRingType = .none
+        field.placeholderString = "テキスト入力 → Enter"
+        field.delegate = self
+        addSubview(field)
+        window?.makeFirstResponder(field)
+        editingField = field
+        editingOrigin = p
+    }
+
+    private func commitTextEditing() {
+        guard let field = editingField else { return }
+        let text = field.stringValue
+        if !text.isEmpty {
+            var a = Annotation(tool: .text, color: currentColor,
+                               lineWidth: currentLineWidth, points: [editingOrigin])
+            a.text = text
+            a.fontSize = max(18, currentLineWidth * 6)
+            annotations.append(a)
+        }
+        field.removeFromSuperview()
+        editingField = nil
+        needsDisplay = true
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        commitTextEditing()
+    }
+
+    // Keyboard
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 { // Esc
+            window?.performClose(nil)
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.modifierFlags.contains(.command),
+           event.charactersIgnoringModifiers?.lowercased() == "z" {
+            undo()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    func undo() {
+        if editingField != nil { commitTextEditing(); return }
+        if !annotations.isEmpty { annotations.removeLast(); needsDisplay = true }
+    }
+
+    func clearAll() {
+        annotations.removeAll()
+        needsDisplay = true
+    }
+
+    // Export: render base image + annotations at full pixel resolution
+
+    func renderComposite() -> NSBitmapImageRep? {
+        commitTextEditing()
+        let pw = Int(pixelSize.width.rounded())
+        let ph = Int(pixelSize.height.rounded())
+        guard pw > 0, ph > 0,
+              let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pw, pixelsHigh: ph,
+                                         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                         isPlanar: false, colorSpaceName: .deviceRGB,
+                                         bytesPerRow: 0, bitsPerPixel: 0) else { return nil }
+        rep.size = NSSize(width: pw, height: ph)
+        guard let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = ctx
+        ctx.imageInterpolation = .high
+        image.draw(in: NSRect(x: 0, y: 0, width: pw, height: ph))
+        let scale = exportScale
+        for a in annotations { drawAnnotation(a, scale: scale) }
+        NSGraphicsContext.restoreGraphicsState()
+        return rep
+    }
+
+    func compositePNG() -> Data? {
+        renderComposite()?.representation(using: .png, properties: [:])
+    }
+}
+
+// MARK: - Preview window controller
+
+final class PreviewWindowController: NSWindowController, NSWindowDelegate {
+    let annotationView: AnnotationView
+    private let colors: [NSColor] = [.systemRed, .systemBlue, .systemGreen,
+                                     .systemYellow, .black, .white]
+
+    init(image: NSImage, pixelSize: NSSize) {
+        // Fit display size within a sensible max, without upscaling.
+        let maxW: CGFloat = 1300, maxH: CGFloat = 800
+        let r = min(maxW / pixelSize.width, maxH / pixelSize.height, 1.0)
+        let disp = NSSize(width: (pixelSize.width * r).rounded(),
+                          height: (pixelSize.height * r).rounded())
+        let toolbarH: CGFloat = 48
+
+        annotationView = AnnotationView(
+            image: image, pixelSize: pixelSize,
+            frame: NSRect(x: 0, y: 0, width: disp.width, height: disp.height))
+
+        let contentRect = NSRect(x: 0, y: 0, width: disp.width, height: disp.height + toolbarH)
+        let window = NSWindow(contentRect: contentRect,
+                              styleMask: [.titled, .closable, .miniaturizable],
+                              backing: .buffered, defer: false)
+        window.title = "スクリーンショット"
+        window.isReleasedWhenClosed = false
+        super.init(window: window)
+        window.delegate = self
+
+        let content = NSView(frame: contentRect)
+        content.wantsLayer = true
+        annotationView.frame = NSRect(x: 0, y: 0, width: disp.width, height: disp.height)
+        annotationView.autoresizingMask = [.width, .height]
+        content.addSubview(annotationView)
+
+        let toolbar = buildToolbar(y: disp.height, width: disp.width, height: toolbarH)
+        toolbar.autoresizingMask = [.width, .minYMargin]
+        content.addSubview(toolbar)
+
+        window.contentView = content
+        window.center()
+        window.makeFirstResponder(annotationView)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func buildToolbar(y: CGFloat, width: CGFloat, height: CGFloat) -> NSView {
+        let bar = NSVisualEffectView(frame: NSRect(x: 0, y: y, width: width, height: height))
+        bar.material = .titlebar
+        bar.blendingMode = .withinWindow
+        bar.state = .active
+
+        let stack = NSStackView(frame: bar.bounds)
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 8
+        stack.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
+        stack.autoresizingMask = [.width, .height]
+
+        // Tool selector
+        let tools = NSSegmentedControl(labels: ["矢印", "□", "○", "ペン", "蛍光", "T"],
+                                       trackingMode: .selectOne,
+                                       target: self, action: #selector(toolChanged(_:)))
+        tools.selectedSegment = 0
+        stack.addArrangedSubview(tools)
+
+        // Color swatches
+        for (i, c) in colors.enumerated() {
+            let b = NSButton(frame: NSRect(x: 0, y: 0, width: 22, height: 22))
+            b.title = ""
+            b.bezelStyle = .shadowlessSquare
+            b.isBordered = false
+            b.wantsLayer = true
+            b.layer?.backgroundColor = c.cgColor
+            b.layer?.cornerRadius = 4
+            b.layer?.borderWidth = (i == 0) ? 2 : 1
+            b.layer?.borderColor = NSColor.secondaryLabelColor.cgColor
+            b.tag = i
+            b.target = self
+            b.action = #selector(colorChanged(_:))
+            b.widthAnchor.constraint(equalToConstant: 22).isActive = true
+            b.heightAnchor.constraint(equalToConstant: 22).isActive = true
+            colorButtons.append(b)
+            stack.addArrangedSubview(b)
+        }
+
+        // Line width
+        let widthLabel = NSTextField(labelWithString: "太さ")
+        widthLabel.font = .systemFont(ofSize: 11)
+        stack.addArrangedSubview(widthLabel)
+        let slider = NSSlider(value: 4, minValue: 1, maxValue: 16,
+                              target: self, action: #selector(widthChanged(_:)))
+        slider.widthAnchor.constraint(equalToConstant: 80).isActive = true
+        stack.addArrangedSubview(slider)
+
+        stack.addArrangedSubview(NSView()) // flexible spacer
+
+        func makeButton(_ title: String, _ action: Selector) -> NSButton {
+            let b = NSButton(title: title, target: self, action: action)
+            b.bezelStyle = .rounded
+            return b
+        }
+        stack.addArrangedSubview(makeButton("元に戻す ⌘Z", #selector(undoAction)))
+        stack.addArrangedSubview(makeButton("全消去", #selector(clearAction)))
+        stack.addArrangedSubview(makeButton("コピー", #selector(copyAction)))
+        let save = makeButton("保存…", #selector(saveAction))
+        save.keyEquivalent = "\r"
+        stack.addArrangedSubview(save)
+
+        bar.addSubview(stack)
+        return bar
+    }
+
+    private var colorButtons: [NSButton] = []
+
+    @objc private func toolChanged(_ sender: NSSegmentedControl) {
+        if let t = Tool(rawValue: sender.selectedSegment) { annotationView.currentTool = t }
+    }
+    @objc private func colorChanged(_ sender: NSButton) {
+        annotationView.currentColor = colors[sender.tag]
+        for (i, b) in colorButtons.enumerated() {
+            b.layer?.borderWidth = (i == sender.tag) ? 2 : 1
+            b.layer?.borderColor = (i == sender.tag)
+                ? NSColor.controlAccentColor.cgColor : NSColor.secondaryLabelColor.cgColor
+        }
+    }
+    @objc private func widthChanged(_ sender: NSSlider) {
+        annotationView.currentLineWidth = CGFloat(sender.doubleValue)
+    }
+    @objc private func undoAction() { annotationView.undo() }
+    @objc private func clearAction() { annotationView.clearAll() }
+
+    @objc private func copyAction() {
+        guard let rep = annotationView.renderComposite(),
+              let data = rep.representation(using: .png, properties: [:]) else { return }
+        let img = NSImage(size: rep.size)
+        img.addRepresentation(rep)
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.writeObjects([img])
+        pb.setData(data, forType: .png)
+        flashTitle("コピーしました")
+    }
+
+    @objc private func saveAction() {
+        guard let data = annotationView.compositePNG() else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.png]
+        panel.nameFieldStringValue = defaultFileName()
+        panel.directoryURL = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
+        panel.begin { [weak self] resp in
+            guard resp == .OK, let url = panel.url else { return }
+            do {
+                try data.write(to: url)
+                self?.flashTitle("保存しました")
+            } catch {
+                let alert = NSAlert(error: error)
+                alert.runModal()
+            }
+        }
+    }
+
+    private func defaultFileName() -> String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH.mm.ss"
+        return "Screenshot \(f.string(from: Date())).png"
+    }
+
+    private func flashTitle(_ msg: String) {
+        let original = window?.title ?? ""
+        window?.title = "✓ \(msg)"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            self?.window?.title = original
+        }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        AppState.shared.previewClosed(self)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        super.keyDown(with: event)
+    }
+}
+
+// MARK: - App state / menu bar
+
+final class AppState {
+    static let shared = AppState()
+    private var controllers: Set<PreviewWindowController> = []
+    func keep(_ c: PreviewWindowController) { controllers.insert(c) }
+    func previewClosed(_ c: PreviewWindowController) { controllers.remove(c) }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    var statusItem: NSStatusItem!
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = statusItem.button {
+            button.image = NSImage(systemSymbolName: "camera.viewfinder",
+                                   accessibilityDescription: "Screenshot")
+            button.image?.isTemplate = true
+        }
+
+        let menu = NSMenu()
+        menu.addItem(makeItem("範囲を選択してキャプチャ", #selector(captureSelection), "1"))
+        menu.addItem(makeItem("ウィンドウをキャプチャ", #selector(captureWindow), "2"))
+        menu.addItem(makeItem("画面全体をキャプチャ", #selector(captureFull), "3"))
+        menu.addItem(.separator())
+        menu.addItem(makeItem("終了", #selector(quit), "q"))
+        statusItem.menu = menu
+    }
+
+    private func makeItem(_ title: String, _ action: Selector, _ key: String) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        item.target = self
+        return item
+    }
+
+    @objc private func captureSelection() { capture(args: ["-i", "-s"]) }
+    @objc private func captureWindow() { capture(args: ["-i", "-w"]) }
+    @objc private func captureFull() { capture(args: []) }
+    @objc private func quit() { NSApp.terminate(nil) }
+
+    private func capture(args: [String]) {
+        let tmp = NSTemporaryDirectory() + "shot-\(UUID().uuidString).png"
+        DispatchQueue.global().async {
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+            task.arguments = args + [tmp]
+            do {
+                try task.run()
+                task.waitUntilExit()
+            } catch {
+                return
+            }
+            let url = URL(fileURLWithPath: tmp)
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: tmp),
+                  let size = attrs[.size] as? Int, size > 0,
+                  let image = NSImage(contentsOf: url) else {
+                return // user cancelled
+            }
+            let px = pixelSizeOf(image)
+            DispatchQueue.main.async {
+                let c = PreviewWindowController(image: image, pixelSize: px)
+                AppState.shared.keep(c)
+                NSApp.activate(ignoringOtherApps: true)
+                c.showWindow(nil)
+                c.window?.makeKeyAndOrderFront(nil)
+            }
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+}
+
+func pixelSizeOf(_ image: NSImage) -> NSSize {
+    var w = 0, h = 0
+    for rep in image.representations {
+        w = max(w, rep.pixelsWide)
+        h = max(h, rep.pixelsHigh)
+    }
+    if w == 0 || h == 0 { return image.size }
+    return NSSize(width: w, height: h)
+}
+
+// MARK: - Entry point
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.run()
