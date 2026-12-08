@@ -17,10 +17,12 @@ struct Annotation {
 
 // MARK: - Drawing helpers (shared by on-screen view and export)
 
-func drawAnnotation(_ a: Annotation, scale: CGFloat) {
+func drawAnnotation(_ a: Annotation, scale: CGFloat, offset: NSPoint = .zero) {
     let color = a.color
     let lw = a.lineWidth * scale
-    func P(_ p: NSPoint) -> NSPoint { NSPoint(x: p.x * scale, y: p.y * scale) }
+    func P(_ p: NSPoint) -> NSPoint {
+        NSPoint(x: (p.x - offset.x) * scale, y: (p.y - offset.y) * scale)
+    }
 
     switch a.tool {
     case .pen, .highlighter:
@@ -124,13 +126,28 @@ final class AnnotationView: NSView, NSTextFieldDelegate {
     override var isFlipped: Bool { false }
     override var acceptsFirstResponder: Bool { true }
 
-    private var exportScale: CGFloat {
-        guard bounds.width > 0 else { return 1 }
-        return pixelSize.width / bounds.width
+    // The image is drawn aspect-fit (letterboxed) within bounds, so it is
+    // never distorted even when the view is wider/taller than the image
+    // (e.g. the window is forced wide by the toolbar). Annotation points are
+    // stored in view coordinates and map 1:1 onto this rect on screen.
+    var imageRect: NSRect {
+        let b = bounds
+        guard pixelSize.width > 0, pixelSize.height > 0, b.width > 0, b.height > 0 else { return b }
+        let s = min(b.width / pixelSize.width, b.height / pixelSize.height)
+        let w = pixelSize.width * s, h = pixelSize.height * s
+        return NSRect(x: (b.width - w) / 2, y: (b.height - h) / 2, width: w, height: h)
+    }
+
+    private func clamp(_ p: NSPoint) -> NSPoint {
+        let r = imageRect
+        return NSPoint(x: min(max(p.x, r.minX), r.maxX),
+                       y: min(max(p.y, r.minY), r.maxY))
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        image.draw(in: bounds)
+        NSColor.windowBackgroundColor.setFill()
+        bounds.fill()
+        image.draw(in: imageRect)
         for a in annotations { drawAnnotation(a, scale: 1) }
         if let c = current { drawAnnotation(c, scale: 1) }
     }
@@ -139,8 +156,9 @@ final class AnnotationView: NSView, NSTextFieldDelegate {
 
     override func mouseDown(with event: NSEvent) {
         commitTextEditing()
-        let p = convert(event.locationInWindow, from: nil)
-        guard bounds.contains(p) else { return }
+        let raw = convert(event.locationInWindow, from: nil)
+        guard imageRect.contains(raw) else { return }
+        let p = clamp(raw)
 
         if currentTool == .text {
             beginTextEditing(at: p)
@@ -152,7 +170,7 @@ final class AnnotationView: NSView, NSTextFieldDelegate {
 
     override func mouseDragged(with event: NSEvent) {
         guard current != nil else { return }
-        let p = convert(event.locationInWindow, from: nil)
+        let p = clamp(convert(event.locationInWindow, from: nil))
         if currentTool == .pen || currentTool == .highlighter {
             current?.points.append(p)
         } else {
@@ -266,8 +284,9 @@ final class AnnotationView: NSView, NSTextFieldDelegate {
         NSGraphicsContext.current = ctx
         ctx.imageInterpolation = .high
         image.draw(in: NSRect(x: 0, y: 0, width: pw, height: ph))
-        let scale = exportScale
-        for a in annotations { drawAnnotation(a, scale: scale) }
+        let r = imageRect
+        let scale = r.width > 0 ? pixelSize.width / r.width : 1
+        for a in annotations { drawAnnotation(a, scale: scale, offset: r.origin) }
         NSGraphicsContext.restoreGraphicsState()
         return rep
     }
@@ -285,12 +304,19 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
                                      .systemYellow, .black, .white]
 
     init(image: NSImage, pixelSize: NSSize) {
-        // Fit display size within a sensible max, without upscaling.
-        let maxW: CGFloat = 1300, maxH: CGFloat = 800
+        let toolbarH: CGFloat = 48
+
+        // Fit display size within the visible screen area (minus title bar,
+        // toolbar and a margin) so the OS never shrinks an oversized window,
+        // which would squash the image and break its aspect ratio.
+        let vis = NSScreen.main?.visibleFrame.size ?? NSSize(width: 1440, height: 850)
+        let titleBarH: CGFloat = 28
+        let margin: CGFloat = 24
+        let maxW = min(1300, vis.width - margin)
+        let maxH = min(900, vis.height - toolbarH - titleBarH - margin)
         let r = min(maxW / pixelSize.width, maxH / pixelSize.height, 1.0)
         let disp = NSSize(width: (pixelSize.width * r).rounded(),
                           height: (pixelSize.height * r).rounded())
-        let toolbarH: CGFloat = 48
 
         annotationView = AnnotationView(
             image: image, pixelSize: pixelSize,
